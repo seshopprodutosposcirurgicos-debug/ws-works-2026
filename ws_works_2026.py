@@ -1,4 +1,5 @@
 import sys
+import json
 import math
 import numpy as np
 import cadquery as cq
@@ -8,7 +9,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QSplitter,
     QFileDialog, QMessageBox, QLabel, QFrame, QDoubleSpinBox, QPushButton,
-    QStackedWidget, QFormLayout, QStyle, QStatusBar, QInputDialog
+    QStackedWidget, QFormLayout, QStyle, QStatusBar, QInputDialog, QComboBox
 )
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QAction
@@ -16,17 +17,19 @@ from PySide6.QtGui import QAction
 class WSWorks2026(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WS Works 2026 - [Peça1 *]")
+        self.setWindowTitle("WS Works 2026 v2.0 - [Peça1.wsprt *]")
         self.resize(1440, 860)
-        
-        # Estado do Modelo 3D e Esboço
+
         self.current_solid = None
-        self.feature_count = {"Esboço": 0, "Ressalto": 0, "Corte": 0, "Filete": 0, "Chanfro": 0}
+        self.historico_operacoes = []  # Guarda o passo a passo para salvar em .wsprt
+        self.feature_count = {"Esboço": 0, "Ressalto": 0, "Revolução": 0, "Corte": 0, "Filete": 0, "Chanfro": 0, "Casca": 0}
+        
         self.modo_esboco = False
-        self.plano_ativo = "XY"  # XY (Superior), XZ (Frontal), YZ (Direito)
-        self.ferramenta_esboco = None  # 'retangulo', 'circulo', 'linha'
+        self.plano_ativo = "XY"  # XY, XZ, YZ ou TOPO
+        self.altura_topo = 0.0
+        self.ferramenta_esboco = None
         self.pontos_clique = []
-        self.entidades_esboco = []  # Lista de formas desenhadas no esboço atual
+        self.entidades_esboco = []
         self.operacao_atual = None
 
         self._setup_menubar()
@@ -38,18 +41,28 @@ class WSWorks2026(QMainWindow):
     def _setup_menubar(self):
         menubar = self.menuBar()
         menu_arquivo = menubar.addMenu("Arquivo")
-        
-        act_novo = QAction("Novo Projeto Limpo", self)
+
+        act_novo = QAction("Novo Projeto (.wsprt)", self)
         act_novo.triggered.connect(self.limpar_projeto)
-        act_abrir = QAction("Abrir (.STEP / .IGES / .STL)...", self)
-        act_abrir.triggered.connect(self.importar_arquivo)
-        act_salvar = QAction("Salvar como .STEP (Compatível SolidWorks)...", self)
-        act_salvar.triggered.connect(self.exportar_step)
         
+        act_abrir_ws = QAction("Abrir Projeto Nativo (.wsprt)...", self)
+        act_abrir_ws.triggered.connect(self.abrir_projeto_wsprt)
+        
+        act_salvar_ws = QAction("Salvar Projeto Nativo (.wsprt)...", self)
+        act_salvar_ws.triggered.connect(self.salvar_projeto_wsprt)
+
+        act_importar = QAction("Importar CAD (.STEP / .STP)...", self)
+        act_importar.triggered.connect(self.importar_step)
+
+        act_exportar = QAction("Exportar para SolidWorks (.STEP / .STL)...", self)
+        act_exportar.triggered.connect(self.exportar_step)
+
         menu_arquivo.addAction(act_novo)
-        menu_arquivo.addAction(act_abrir)
+        menu_arquivo.addAction(act_abrir_ws)
+        menu_arquivo.addAction(act_salvar_ws)
         menu_arquivo.addSeparator()
-        menu_arquivo.addAction(act_salvar)
+        menu_arquivo.addAction(act_importar)
+        menu_arquivo.addAction(act_exportar)
 
         menubar.addMenu("Editar")
         menubar.addMenu("Exibir")
@@ -81,47 +94,48 @@ class WSWorks2026(QMainWindow):
         main_layout.setContentsMargins(2, 2, 2, 2)
         main_layout.setSpacing(2)
 
-        # 1. COMMAND MANAGER (Abas estilo SolidWorks)
+        # 1. COMMAND MANAGER
         self.ribbon = QTabWidget()
         self.ribbon.setMaximumHeight(115)
+
+        # --- ABA ESBOÇO ---
+        tab_esboco = QWidget()
+        lay_esb = QHBoxLayout(tab_esboco)
+        lay_esb.setContentsMargins(4, 2, 4, 2)
+        lay_esb.addWidget(self._criar_botao_sw("Abrir/Sair\nEsboço 2D", QStyle.SP_FileIcon, self.alternar_modo_esboco))
+        lay_esb.addWidget(self._criar_botao_sw("Esboçar no\nTopo da Peça", QStyle.SP_ArrowUp, self.esbocar_no_topo))
+        lay_esb.addWidget(self._criar_botao_sw("Dimensão\nInteligente", QStyle.SP_FileDialogInfoView, self.aplicar_dimensao_inteligente))
+        lay_esb.addWidget(self._separador_vertical())
+        lay_esb.addWidget(self._criar_botao_sw("Linha\n(Polilinha)", QStyle.SP_ArrowForward, lambda: self.selecionar_ferramenta_desenho("linha")))
+        lay_esb.addWidget(self._criar_botao_sw("Retângulo\nde Canto", QStyle.SP_DesktopIcon, lambda: self.selecionar_ferramenta_desenho("retangulo")))
+        lay_esb.addWidget(self._criar_botao_sw("Círculo", QStyle.SP_DriveDVDIcon, lambda: self.selecionar_ferramenta_desenho("circulo")))
+        lay_esb.addWidget(self._criar_botao_sw("Polígono\n(Sextavado)", QStyle.SP_ComputerIcon, self.adicionar_poligono))
+        lay_esb.addWidget(self._separador_vertical())
+        lay_esb.addWidget(self._criar_botao_sw("Fechar Perfil\n(Linha)", QStyle.SP_DialogOkButton, self.fechar_polilinha))
+        lay_esb.addWidget(self._criar_botao_sw("Limpar\nEsboço", QStyle.SP_TrashIcon, self.limpar_esboco_atual))
+        lay_esb.addStretch()
 
         # --- ABA RECURSOS ---
         tab_recursos = QWidget()
         lay_rec = QHBoxLayout(tab_recursos)
         lay_rec.setContentsMargins(4, 2, 4, 2)
         lay_rec.addWidget(self._criar_botao_sw("Ressalto/Base\nExtrudado", QStyle.SP_FileDialogNewFolder, lambda: self.abrir_property_manager("extrusao")))
+        lay_rec.addWidget(self._criar_botao_sw("Ressalto\nRevolucionado", QStyle.SP_BrowserReload, lambda: self.abrir_property_manager("revolucao")))
+        lay_rec.addWidget(self._separador_vertical())
         lay_rec.addWidget(self._criar_botao_sw("Corte\nExtrudado", QStyle.SP_DialogDiscardButton, lambda: self.abrir_property_manager("corte")))
         lay_rec.addWidget(self._criar_botao_sw("Assistente\nde Furação", QStyle.SP_DialogHelpButton, lambda: self.abrir_property_manager("furo_rapido")))
         lay_rec.addWidget(self._separador_vertical())
         lay_rec.addWidget(self._criar_botao_sw("Filete\n(Raio)", QStyle.SP_DialogApplyButton, lambda: self.abrir_property_manager("filete")))
         lay_rec.addWidget(self._criar_botao_sw("Chanfro", QStyle.SP_ArrowDown, lambda: self.abrir_property_manager("chanfro")))
-        lay_rec.addWidget(self._separador_vertical())
-        lay_rec.addWidget(self._criar_botao_sw("Bloco Rápido\n(Exemplo)", QStyle.SP_ComputerIcon, self.criar_bloco_exemplo))
+        lay_rec.addWidget(self._criar_botao_sw("Casca\n(Oco)", QStyle.SP_DriveHDIcon, lambda: self.abrir_property_manager("casca")))
         lay_rec.addStretch()
 
-        # --- ABA ESBOÇO (FERRAMENTAS DE DESENHO INTERATIVAS) ---
-        tab_esboco = QWidget()
-        lay_esb = QHBoxLayout(tab_esboco)
-        lay_esb.setContentsMargins(4, 2, 4, 2)
-        
-        self.btn_esboco = self._criar_botao_sw("Abrir/Sair\nEsboço 2D", QStyle.SP_FileIcon, self.alternar_modo_esboco)
-        lay_esb.addWidget(self.btn_esboco)
-        lay_esb.addWidget(self._criar_botao_sw("Dimensão\nInteligente", QStyle.SP_FileDialogInfoView, self.aplicar_dimensao_inteligente))
-        lay_esb.addWidget(self._separador_vertical())
-        
-        lay_esb.addWidget(self._criar_botao_sw("Linha\n(Polilinha)", QStyle.SP_ArrowForward, lambda: self.selecionar_ferramenta_desenho("linha")))
-        lay_esb.addWidget(self._criar_botao_sw("Retângulo\nde Canto", QStyle.SP_DesktopIcon, lambda: self.selecionar_ferramenta_desenho("retangulo")))
-        lay_esb.addWidget(self._criar_botao_sw("Círculo", QStyle.SP_DriveDVDIcon, lambda: self.selecionar_ferramenta_desenho("circulo")))
-        lay_esb.addWidget(self._separador_vertical())
-        lay_esb.addWidget(self._criar_botao_sw("Fechar Perfil\n(Linha)", QStyle.SP_DialogOkButton, self.fechar_polilinha))
-        lay_esb.addWidget(self._criar_botao_sw("Limpar\nEsboço", QStyle.SP_TrashIcon, self.limpar_esboco_atual))
-        lay_esb.addStretch()
-
-        # --- ABA AVALIAR ---
+        # --- ABA AVALIAR / ARQUIVO ---
         tab_aval = QWidget()
         lay_aval = QHBoxLayout(tab_aval)
         lay_aval.addWidget(self._criar_botao_sw("Propriedades\nde Massa", QStyle.SP_DriveHDIcon, self.mostrar_propriedades_massa))
-        lay_aval.addWidget(self._criar_botao_sw("Salvar\n.STEP", QStyle.SP_DialogSaveButton, self.exportar_step))
+        lay_aval.addWidget(self._criar_botao_sw("Salvar Projeto\n(.WSPRT)", QStyle.SP_DialogSaveButton, self.salvar_projeto_wsprt))
+        lay_aval.addWidget(self._criar_botao_sw("Exportar\n.STEP", QStyle.SP_DialogApplyButton, self.exportar_step))
         lay_aval.addStretch()
 
         self.ribbon.addTab(tab_esboco, "Esboço")
@@ -132,7 +146,6 @@ class WSWorks2026(QMainWindow):
         # 2. ÁREA PRINCIPAL
         splitter = QSplitter(Qt.Horizontal)
 
-        # Painel Esquerdo: Árvore de Projeto + PropertyManager
         self.left_stack = QStackedWidget()
         self.left_stack.setMaximumWidth(300)
         self.left_stack.setMinimumWidth(250)
@@ -164,7 +177,7 @@ class WSWorks2026(QMainWindow):
         self.spin_dim1.setRange(0.1, 5000.0)
         self.spin_dim1.setValue(20.0)
         self.spin_dim1.setSuffix(" mm")
-        self.lbl_d1 = QLabel("Profundidade / Raio:")
+        self.lbl_d1 = QLabel("Valor:")
         form.addRow(self.lbl_d1, self.spin_dim1)
         prop_layout.addLayout(form)
         prop_layout.addStretch()
@@ -172,7 +185,7 @@ class WSWorks2026(QMainWindow):
         self.left_stack.addWidget(self.prop_widget)
         splitter.addWidget(self.left_stack)
 
-        # Lado Direito: Barra Heads-Up + Viewport 3D/2D
+        # Viewport + Barra Heads-Up
         right_container = QWidget()
         right_layout = QVBoxLayout(right_container)
         right_layout.setContentsMargins(0, 0, 0, 0)
@@ -182,11 +195,11 @@ class WSWorks2026(QMainWindow):
         headsup_bar.setContentsMargins(6, 2, 6, 2)
         for nome, func in [
             ("Zoom Ajustar", lambda: self.plotter.reset_camera()),
-            ("Normal Ao (Esboço)", self.alinhar_camera_plano),
-            ("Vista Isométrica", self.vista_isometrica),
-            ("Vista Frontal (XZ)", lambda: self.selecionar_plano("XZ")),
-            ("Vista Superior (XY)", lambda: self.selecionar_plano("XY")),
-            ("Vista Direita (YZ)", lambda: self.selecionar_plano("YZ")),
+            ("Normal Ao", self.alinhar_camera_plano),
+            ("Isométrica", self.vista_isometrica),
+            ("Frontal (XZ)", lambda: self.selecionar_plano("XZ")),
+            ("Superior (XY)", lambda: self.selecionar_plano("XY")),
+            ("Direita (YZ)", lambda: self.selecionar_plano("YZ")),
         ]:
             b = QPushButton(nome)
             b.setMaximumHeight(24)
@@ -206,17 +219,3 @@ class WSWorks2026(QMainWindow):
     def _setup_statusbar(self):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage("Selecione um Plano (Frontal, Superior ou Direito) e clique em 'Abrir Esboço 2D' para desenhar.")
-
-    def _configurar_mouse_3d(self):
-        # Captura cliques na área gráfica para desenhar em 2D
-        def on_click(obj, event):
-            if not self.modo_esboco or not self.ferramenta_esboco:
-                return
-            click_pos = self.plotter.interactor.GetEventPosition()
-            picker = pv.vtk.vtkWorldPointPicker()
-            picker.Pick(click_pos, click_pos, 0, self.plotter.renderer)
-            pt = picker.GetPickPosition()
-            
-            # Projeta o ponto 3D no plano 2D ativo e arredonda para grade de 1mm
-            if self.plano_ativo == "XY":
