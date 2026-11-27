@@ -8,8 +8,8 @@ from pyvistaqt import QtInteractor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QSplitter,
-    QFileDialog, QMessageBox, QLabel, QFrame, QDoubleSpinBox, QPushButton,
-    QStackedWidget, QFormLayout, QStyle, QStatusBar, QInputDialog, QComboBox
+    QFileDialog, QMessageBox, QLabel, QFrame, QDoubleSpinBox, QSpinBox,
+    QPushButton, QStackedWidget, QFormLayout, QStyle, QStatusBar, QInputDialog
 )
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QAction
@@ -17,15 +17,19 @@ from PySide6.QtGui import QAction
 class WSWorks2026(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WS Works 2026 v2.0 - [Peça1.wsprt *]")
-        self.resize(1440, 860)
+        self.setWindowTitle("WS Works 2026 v3.0 - [Peça1.wsprt *]")
+        self.resize(1460, 880)
 
+        # Estado Peça 3D Paramétrica
         self.current_solid = None
-        self.historico_operacoes = []  # Guarda o passo a passo para salvar em .wsprt
-        self.feature_count = {"Esboço": 0, "Ressalto": 0, "Revolução": 0, "Corte": 0, "Filete": 0, "Chanfro": 0, "Casca": 0}
-        
+        self.historico_operacoes = []
+        self.modo_montagem = False
+        self.componentes_montagem = []  # Lista de dicts: {nome, caminho, x, y, z, rx, ry, rz, solid}
+        self.comp_selecionado_idx = -1
+
+        # Estado Esboço 2D
         self.modo_esboco = False
-        self.plano_ativo = "XY"  # XY, XZ, YZ ou TOPO
+        self.plano_ativo = "XY"
         self.altura_topo = 0.0
         self.ferramenta_esboco = None
         self.pontos_clique = []
@@ -42,24 +46,29 @@ class WSWorks2026(QMainWindow):
         menubar = self.menuBar()
         menu_arquivo = menubar.addMenu("Arquivo")
 
-        act_novo = QAction("Novo Projeto (.wsprt)", self)
-        act_novo.triggered.connect(self.limpar_projeto)
-        
-        act_abrir_ws = QAction("Abrir Projeto Nativo (.wsprt)...", self)
-        act_abrir_ws.triggered.connect(self.abrir_projeto_wsprt)
-        
-        act_salvar_ws = QAction("Salvar Projeto Nativo (.wsprt)...", self)
-        act_salvar_ws.triggered.connect(self.salvar_projeto_wsprt)
+        act_novo_peca = QAction("Nova Peça (.wsprt)", self)
+        act_novo_peca.triggered.connect(self.limpar_projeto)
 
-        act_importar = QAction("Importar CAD (.STEP / .STP)...", self)
+        act_nova_mont = QAction("Nova Montagem (.wsasm)", self)
+        act_nova_mont.triggered.connect(self.iniciar_modo_montagem)
+
+        act_abrir = QAction("Abrir Projeto (.wsprt / .wsasm)...", self)
+        act_abrir.triggered.connect(self.abrir_projeto_nativo)
+
+        act_salvar = QAction("Salvar Projeto (.wsprt / .wsasm)...", self)
+        act_salvar.triggered.connect(self.salvar_projeto_nativo)
+
+        act_importar = QAction("Importar Peça (.STEP / .STP)...", self)
         act_importar.triggered.connect(self.importar_step)
 
         act_exportar = QAction("Exportar para SolidWorks (.STEP / .STL)...", self)
         act_exportar.triggered.connect(self.exportar_step)
 
-        menu_arquivo.addAction(act_novo)
-        menu_arquivo.addAction(act_abrir_ws)
-        menu_arquivo.addAction(act_salvar_ws)
+        menu_arquivo.addAction(act_novo_peca)
+        menu_arquivo.addAction(act_nova_mont)
+        menu_arquivo.addSeparator()
+        menu_arquivo.addAction(act_abrir)
+        menu_arquivo.addAction(act_salvar)
         menu_arquivo.addSeparator()
         menu_arquivo.addAction(act_importar)
         menu_arquivo.addAction(act_exportar)
@@ -128,18 +137,32 @@ class WSWorks2026(QMainWindow):
         lay_rec.addWidget(self._criar_botao_sw("Filete\n(Raio)", QStyle.SP_DialogApplyButton, lambda: self.abrir_property_manager("filete")))
         lay_rec.addWidget(self._criar_botao_sw("Chanfro", QStyle.SP_ArrowDown, lambda: self.abrir_property_manager("chanfro")))
         lay_rec.addWidget(self._criar_botao_sw("Casca\n(Oco)", QStyle.SP_DriveHDIcon, lambda: self.abrir_property_manager("casca")))
+        lay_rec.addWidget(self._separador_vertical())
+        lay_rec.addWidget(self._criar_botao_sw("Padrão\nLinear (X)", QStyle.SP_FileDialogListView, lambda: self.abrir_property_manager("padrao_linear")))
+        lay_rec.addWidget(self._criar_botao_sw("Espelhar\nCorpo (YZ)", QStyle.SP_FileDialogDetailedView, self.aplicar_espelho))
         lay_rec.addStretch()
 
-        # --- ABA AVALIAR / ARQUIVO ---
+        # --- ABA MONTAGEM (.WSASM) ---
+        tab_montagem = QWidget()
+        lay_mont = QHBoxLayout(tab_montagem)
+        lay_mont.setContentsMargins(4, 2, 4, 2)
+        lay_mont.addWidget(self._criar_botao_sw("Modo\nMontagem", QStyle.SP_DirOpenIcon, self.iniciar_modo_montagem))
+        lay_mont.addWidget(self._criar_botao_sw("Inserir Peça\n(.STEP)", QStyle.SP_FileDialogNewFolder, self.inserir_componente_montagem))
+        lay_mont.addWidget(self._criar_botao_sw("Posicionar\nComponente", QStyle.SP_DialogYesButton, self.abrir_painel_posicao_montagem))
+        lay_mont.addWidget(self._criar_botao_sw("Salvar Montagem\n(.WSASM)", QStyle.SP_DialogSaveButton, self.salvar_projeto_nativo))
+        lay_mont.addStretch()
+
+        # --- ABA AVALIAR ---
         tab_aval = QWidget()
         lay_aval = QHBoxLayout(tab_aval)
         lay_aval.addWidget(self._criar_botao_sw("Propriedades\nde Massa", QStyle.SP_DriveHDIcon, self.mostrar_propriedades_massa))
-        lay_aval.addWidget(self._criar_botao_sw("Salvar Projeto\n(.WSPRT)", QStyle.SP_DialogSaveButton, self.salvar_projeto_wsprt))
+        lay_aval.addWidget(self._criar_botao_sw("Salvar Projeto\n(.WSPRT)", QStyle.SP_DialogSaveButton, self.salvar_projeto_nativo))
         lay_aval.addWidget(self._criar_botao_sw("Exportar\n.STEP", QStyle.SP_DialogApplyButton, self.exportar_step))
         lay_aval.addStretch()
 
         self.ribbon.addTab(tab_esboco, "Esboço")
         self.ribbon.addTab(tab_recursos, "Recursos")
+        self.ribbon.addTab(tab_montagem, "Montagem")
         self.ribbon.addTab(tab_aval, "Avaliar")
         main_layout.addWidget(self.ribbon)
 
@@ -147,15 +170,17 @@ class WSWorks2026(QMainWindow):
         splitter = QSplitter(Qt.Horizontal)
 
         self.left_stack = QStackedWidget()
-        self.left_stack.setMaximumWidth(300)
-        self.left_stack.setMinimumWidth(250)
+        self.left_stack.setMaximumWidth(310)
+        self.left_stack.setMinimumWidth(260)
 
+        # Página 0: FeatureManager Design Tree
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabel("FeatureManager (Peça1)")
+        self.tree.setHeaderLabel("FeatureManager (Duplo clique edita)")
         self.tree.itemClicked.connect(self.ao_clicar_arvore)
+        self.tree.itemDoubleClicked.connect(self.editar_item_arvore)
         self.left_stack.addWidget(self.tree)
 
-        # PropertyManager
+        # Página 1: PropertyManager (Operações de Peça)
         self.prop_widget = QWidget()
         prop_layout = QVBoxLayout(self.prop_widget)
         self.prop_title = QLabel("<b>Propriedades</b>")
@@ -178,44 +203,5 @@ class WSWorks2026(QMainWindow):
         self.spin_dim1.setValue(20.0)
         self.spin_dim1.setSuffix(" mm")
         self.lbl_d1 = QLabel("Valor:")
-        form.addRow(self.lbl_d1, self.spin_dim1)
-        prop_layout.addLayout(form)
-        prop_layout.addStretch()
 
-        self.left_stack.addWidget(self.prop_widget)
-        splitter.addWidget(self.left_stack)
-
-        # Viewport + Barra Heads-Up
-        right_container = QWidget()
-        right_layout = QVBoxLayout(right_container)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
-
-        headsup_bar = QHBoxLayout()
-        headsup_bar.setContentsMargins(6, 2, 6, 2)
-        for nome, func in [
-            ("Zoom Ajustar", lambda: self.plotter.reset_camera()),
-            ("Normal Ao", self.alinhar_camera_plano),
-            ("Isométrica", self.vista_isometrica),
-            ("Frontal (XZ)", lambda: self.selecionar_plano("XZ")),
-            ("Superior (XY)", lambda: self.selecionar_plano("XY")),
-            ("Direita (YZ)", lambda: self.selecionar_plano("YZ")),
-        ]:
-            b = QPushButton(nome)
-            b.setMaximumHeight(24)
-            b.clicked.connect(func)
-            headsup_bar.addWidget(b)
-        headsup_bar.addStretch()
-        right_layout.addLayout(headsup_bar)
-
-        self.plotter = QtInteractor(self)
-        self.plotter.set_background("#DCE6F2", top="#FFFFFF")
-        right_layout.addWidget(self.plotter.interactor)
-
-        splitter.addWidget(right_container)
-        splitter.setSizes()
-        main_layout.addWidget(splitter)
-
-    def _setup_statusbar(self):
-        self.status = QStatusBar()
-        self.setStatusBar(self.status)
+        self.spin_qtd = QSpinBox()
